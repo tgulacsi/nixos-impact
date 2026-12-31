@@ -9,12 +9,15 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
+	// "github.com/hashicorp/go-version"
 )
 
 type Package struct {
@@ -29,6 +32,8 @@ type Change struct {
 	New  []Package `json:"new,omitempty"`
 }
 
+func comparePackages(a, b Package) int { return strings.Compare(a.Version, b.Version) }
+
 func nix(ctx context.Context, args ...string) ([]byte, error) {
 	args = append([]string{"--extra-experimental-features", "nix-command flakes"}, args...)
 	c := exec.CommandContext(ctx, "nix", args...)
@@ -40,7 +45,14 @@ func nix(ctx context.Context, args ...string) ([]byte, error) {
 	return b, nil
 }
 
-const apply = `c: let packages = c.environment.systemPackages ++ builtins.concatLists (builtins.map (u: u.packages) (builtins.attrValues c.users.users)) ++ [ c.boot.kernelPackages.kernel c.systemd.package ]; in builtins.map (p: { name = p.pname or (builtins.parseDrvName p.name).name; version = p.version or (builtins.parseDrvName p.name).version; drvPath = p.drvPath; }) packages`
+const apply = `c: let packages = c.environment.systemPackages ++
+	builtins.concatLists (builtins.map (u: u.packages) (builtins.attrValues c.users.users)) ++
+	[ c.boot.kernelPackages.kernel c.systemd.package ]; in
+	builtins.map (p: {
+		name = p.pname or (builtins.parseDrvName p.name).name;
+		version = p.version or (builtins.parseDrvName p.name).version;
+		drvPath = p.drvPath;
+	}) packages`
 
 func snapshot(ctx context.Context, flake, host, lock string) ([]Package, error) {
 	attr := flake + "#nixosConfigurations." + stringQuote(host) + ".config"
@@ -67,31 +79,22 @@ func group(ps []Package) map[string][]Package {
 		}
 	}
 	for _, v := range m {
-		sort.Slice(v, func(i, j int) bool {
-			if v[i].Version != v[j].Version {
-				return v[i].Version < v[j].Version
-			}
-			return v[i].DrvPath < v[j].DrvPath
-		})
+		slices.SortFunc(v, comparePackages)
 	}
 	return m
 }
+
 func diff(old, new []Package) []Change {
 	a, b := group(old), group(new)
-	names := map[string]bool{}
+	names := make(map[string]struct{}, len(old)+len(new))
 	for n := range a {
-		names[n] = true
+		names[n] = struct{}{}
 	}
 	for n := range b {
-		names[n] = true
+		names[n] = struct{}{}
 	}
-	keys := []string{}
-	for n := range names {
-		keys = append(keys, n)
-	}
-	sort.Strings(keys)
-	out := []Change{}
-	for _, n := range keys {
+	out := make([]Change, 0, len(names))
+	for _, n := range slices.Sorted(maps.Keys(names)) {
 		x, y := a[n], b[n]
 		kind := ""
 		switch {
@@ -112,15 +115,27 @@ func diff(old, new []Package) []Change {
 	}
 	return out
 }
+
 func versions(ps []Package) string {
-	v := []string{}
+	if !slices.IsSortedFunc(ps, comparePackages) {
+		log.Printf("WARN: ps is not sorted!")
+		slices.SortFunc(ps, comparePackages)
+	}
+	var last string
+	var buf strings.Builder
+	v := make([]string, len(ps))
 	for _, p := range ps {
-		if len(v) == 0 || v[len(v)-1] != p.Version {
-			v = append(v, p.Version)
+		if len(v) == 0 || last != p.Version {
+			last = p.Version
+			if len(v) != 0 {
+				buf.WriteString(", ")
+			}
+			buf.WriteString(p.Version)
 		}
 	}
-	return strings.Join(v, ", ")
+	return buf.String()
 }
+
 func equal(a, b []Package) bool {
 	if len(a) != len(b) {
 		return false
@@ -132,6 +147,7 @@ func equal(a, b []Package) bool {
 	}
 	return true
 }
+
 func run(ctx context.Context) error {
 	flake := flag.String("flake", ".", "local flake directory")
 	host := flag.String("host", "", "NixOS configuration name (default: hostname)")
@@ -173,7 +189,7 @@ func run(ctx context.Context) error {
 	fmt.Fprintln(os.Stderr, "Resolving updated inputs...")
 	args := []string{"flake", "update", "--flake", dir, "--reference-lock-file", oldLock, "--output-lock-file", newLock}
 	if *inputs != "" {
-		for _, i := range strings.Split(*inputs, ",") {
+		for i := range strings.SplitSeq(*inputs, ",") {
 			i = strings.TrimSpace(i)
 			if i == "" || strings.HasPrefix(i, "-") {
 				return fmt.Errorf("invalid input: %q", i)
